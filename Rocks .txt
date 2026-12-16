@@ -1,0 +1,724 @@
+-- TrapHub: Aether UI + Unnamed ESP integration.
+-- Renderer derived from ic3w0lf22/Unnamed-ESP, GPL-3.0.
+-- Upstream: 81795d9f056686e5c728f509eff4c90a1969bf96
+-- Build with: python build-esp.py. Run the resulting TrapHub.lua.
+-- Requires loadstring and game:HttpGet; touch clients use a ScreenGui overlay.
+
+local CreateScreenDrawing = (function()
+-- Drawing-compatible GUI primitives for touch clients and executors without Drawing.
+-- Coordinates use the camera viewport, independently of the menu's UI scale.
+return function()
+    local gui, objects = nil, {}
+    local function root()
+        if gui then return gui end
+        gui = Instance.new("ScreenGui")
+        gui.Name = "RockstarHubOverlay"
+        gui.IgnoreGuiInset, gui.ResetOnSpawn = true, false
+        gui.DisplayOrder = 100
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        -- Disable device safe-area offsets: WorldToViewportPoint already uses
+        -- the full viewport. These properties are optional on older clients.
+        pcall(function() gui.ScreenInsets = Enum.ScreenInsets.None end)
+        pcall(function() gui.ClipToDeviceSafeArea = false end)
+        gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+        return gui
+    end
+    local function frame(parent)
+        local object = Instance.new("Frame")
+        object.BorderSizePixel = 0
+        object.Active = false
+        object.Parent = parent
+        return object
+    end
+    local function line(object, a, b, thickness)
+        local delta = b - a
+        object.AnchorPoint = Vector2.new(0.5, 0.5)
+        object.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+        object.Size = UDim2.fromOffset(delta.Magnitude, thickness)
+        object.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+    end
+    local backend = {}
+    function backend.new(kind)
+        assert(kind == "Line" or kind == "Quad" or kind == "Square" or kind == "Circle" or kind == "Text",
+            "Unsupported overlay primitive: " .. tostring(kind))
+        local values = { Visible = false, Transparency = 1, Color = Color3.new(1, 1, 1),
+            Thickness = 1, Position = Vector2.zero, Size = kind == "Text" and 14 or Vector2.zero,
+            From = Vector2.zero, To = Vector2.zero, PointA = Vector2.zero, PointB = Vector2.zero,
+            PointC = Vector2.zero, PointD = Vector2.zero, Radius = 0, Text = "", Center = false,
+            Outline = false, OutlineColor = Color3.new(0, 0, 0), Filled = false, ZIndex = 1 }
+        local object = kind == "Text" and Instance.new("TextLabel") or frame(root())
+        object.Parent = root()
+        object.Visible = false
+        local stroke, edges
+        if kind == "Text" then
+            object.BackgroundTransparency = 1
+            object.Font = Enum.Font.SourceSans
+            object.TextYAlignment = Enum.TextYAlignment.Top
+        elseif kind == "Quad" then
+            object.BackgroundTransparency = 1
+            object.Size = UDim2.fromScale(1, 1)
+            edges = { frame(object), frame(object), frame(object), frame(object) }
+        elseif kind ~= "Line" then
+            stroke = Instance.new("UIStroke")
+            stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+            stroke.Parent = object
+            if kind == "Circle" then
+                local corner = Instance.new("UICorner")
+                corner.CornerRadius = UDim.new(0.5, 0)
+                corner.Parent = object
+            end
+        end
+        local removed, measuredText, measuredSize, bounds = false, nil, nil, nil
+        local function textBounds()
+            if measuredText ~= values.Text or measuredSize ~= values.Size then
+                bounds = game:GetService("TextService"):GetTextSize(values.Text, values.Size,
+                    object.Font, Vector2.new(10000, 10000))
+                measuredText, measuredSize = values.Text, values.Size
+            end
+            return bounds
+        end
+        local function update()
+            object.Visible = values.Visible
+            object.ZIndex = math.max(1, values.ZIndex)
+            local alpha = 1 - math.clamp(values.Transparency, 0, 1)
+            if kind == "Text" then
+                object.Text = values.Text
+                object.TextSize = values.Size
+                object.TextColor3 = values.Color
+                object.TextTransparency = alpha
+                object.TextStrokeColor3 = values.OutlineColor
+                object.TextStrokeTransparency = values.Outline and alpha or 1
+                local bounds = textBounds()
+                object.AnchorPoint = Vector2.new(values.Center and 0.5 or 0, 0)
+                object.Position = UDim2.fromOffset(values.Position.X, values.Position.Y)
+                object.Size = UDim2.fromOffset(bounds.X + 2, bounds.Y + 2)
+            elseif kind == "Quad" then
+                local points = { values.PointA, values.PointB, values.PointC, values.PointD }
+                for i, edge in ipairs(edges) do
+                    line(edge, points[i], points[i % 4 + 1], values.Thickness)
+                    edge.BackgroundColor3, edge.BackgroundTransparency = values.Color, alpha
+                end
+            elseif kind == "Line" then
+                line(object, values.From, values.To, values.Thickness)
+                object.BackgroundColor3, object.BackgroundTransparency = values.Color, alpha
+            else
+                local size = kind == "Circle" and Vector2.new(values.Radius * 2, values.Radius * 2) or values.Size
+                object.AnchorPoint = kind == "Circle" and Vector2.new(0.5, 0.5) or Vector2.zero
+                object.Position = UDim2.fromOffset(values.Position.X, values.Position.Y)
+                object.Size = UDim2.fromOffset(math.max(0, size.X), math.max(0, size.Y))
+                object.BackgroundColor3 = values.Color
+                object.BackgroundTransparency = values.Filled and alpha or 1
+                stroke.Color, stroke.Thickness, stroke.Transparency = values.Color, values.Thickness, alpha
+                stroke.Enabled = not values.Filled
+            end
+        end
+        local proxy
+        local function remove()
+            if removed then return end
+            removed = true
+            objects[proxy] = nil
+            object:Destroy()
+        end
+        proxy = setmetatable({}, {
+            __index = function(_, key)
+                if key == "Remove" or key == "Destroy" then return remove end
+                if key == "TextBounds" then
+                    return textBounds()
+                end
+                return values[key]
+            end,
+            __newindex = function(_, key, value)
+                if removed then return end
+                if values[key] == value then return end
+                values[key] = value
+                update()
+            end,
+        })
+        objects[proxy] = true
+        return proxy
+    end
+    function backend:Destroy()
+        for object in pairs(objects) do object:Remove() end
+        if gui then gui:Destroy() gui = nil end
+    end
+    return backend
+end
+
+end)()
+local overlayInput = game:GetService("UserInputService")
+local touchOverlay = true -- Dedicated mobile build, including desktop testing.
+local Drawing = Drawing
+local screenDrawing
+-- Prefer the executor's renderer on every platform. Creating GUI primitives
+-- automatically on phones introduced an additional in-game GUI surface.
+if not Drawing or type(Drawing.new) ~= "function" then
+    screenDrawing = CreateScreenDrawing()
+    Drawing = screenDrawing
+end
+
+local function CreateUnnamedESP()
+    assert(Drawing and type(Drawing.new) == "function", "Drawing API is unavailable")
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local UserInputService = game:GetService("UserInputService")
+    local LocalPlayer = Players.LocalPlayer
+    local Mouse = LocalPlayer:GetMouse()
+    local Camera = assert(workspace.CurrentCamera, "No active camera")
+    local WTVP = Camera.WorldToViewportPoint
+    local WorldToViewport = function(...) return WTVP(Camera, ...) end
+    local V2New, V3New = Vector2.new, Vector3.new
+    local shared = { InstanceData = {} }
+    local LineBox = {}
+    local drawings, connections = {}, {}
+    local destroyed = false
+    local whitelist
+    local targeted, targetKind, targetProvider
+    local style, Options
+    local function isWhitelisted(player)
+        return whitelist and whitelist:IsWhitelisted(player) or false
+    end
+    local function isTargeted(player)
+        return Options and Options.Enabled.Value and Options.ShowTarget.Value and targeted == player
+    end
+    local function playerColor(player, default)
+        if isWhitelisted(player) then return whitelist.Color end
+        if isTargeted(player) then return style.TargetColor end
+        return default
+    end
+    local LastRefresh = 0
+    local IgnoreList = {}
+    local TracerPosition = V2New(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y - 16)
+    local EnemyColor, TeamColor = Color3.new(1, 1, 1), Color3.new(1, 1, 1)
+    local Rainbow = false
+    local CustomCharacter, CustomPlayerTag, CustomRootPartName, GetAliveState, GetHealth
+    style = {
+        BoxColor = Color3.new(1, 1, 1), NameColor = Color3.new(1, 1, 1),
+        TracerColor = Color3.fromRGB(167, 139, 250), HeadDotColor = Color3.new(1, 1, 1),
+        SkeletonColor = Color3.new(1, 1, 1), TargetColor = Color3.fromRGB(255, 180, 70),
+    }
+    local defaults = {
+        Enabled = false, ShowTeam = true, ShowTeamColor = false,
+        ShowName = true, ShowDistance = true, ShowHealth = true,
+        ShowBoxes = true, ShowTracers = false, ShowDot = false,
+        VisCheck = false, TextOutline = true, TextSize = 14,
+        MaxDistance = 2500, RefreshRate = 16, YOffset = 0,
+        BoxThickness = 4, ShowSkeleton = false, SkeletonThickness = 1.5, ShowTarget = false,
+    }
+    Options = {}
+    for name, value in pairs(defaults) do Options[name] = { Value = value } end
+    local QUAD_SUPPORTED_EXPLOIT = pcall(function() Drawing.new("Quad"):Remove() end)
+    local function Combine(...)
+        local result = {}
+        for _, values in ipairs({ ... }) do
+            for key, value in pairs(values) do result[key] = value end
+        end
+        return result
+    end
+    local function Set(object, property, value) object[property] = value end
+
+local function GetCharacter(Player)
+	return CustomCharacter and CustomCharacter(Player) or Player.Character
+end
+
+local function GetMouseLocation()
+	return UserInputService:GetMouseLocation();
+end
+
+local function MouseHoveringOver(Values)
+	local X1, Y1, X2, Y2 = Values[1], Values[2], Values[3], Values[4]
+	local MLocation = GetMouseLocation();
+	return (MLocation.x >= X1 and MLocation.x <= (X1 + (X2 - X1))) and (MLocation.y >= Y1 and MLocation.y <= (Y1 + (Y2 - Y1)));
+end
+
+local function GetTableData(t) -- basically table.foreach i dont even know why i made this
+	if typeof(t) ~= 'table' then return end
+
+	return setmetatable(t, {
+		__call = function(t, func)
+			if typeof(func) ~= 'function' then return end;
+			for i, v in pairs(t) do
+				pcall(func, i, v);
+			end
+		end;
+	});
+end
+local function Format(format, ...)
+	return string.format(format, ...);
+end
+local function CalculateValue(Min, Max, Percent)
+	return Min + math.floor(((Max - Min) * Percent) + .5);
+end
+
+local function NewDrawing(InstanceName)
+	local Instance = Drawing.new(InstanceName)
+	drawings[Instance] = true
+
+	return (function(Properties)
+		for i, v in pairs(Properties) do
+			pcall(Set, Instance, i, v)
+		end
+
+		return Instance
+	end)
+end
+
+
+function LineBox:Create(Properties)
+	local Box = { Visible = true }; -- prevent errors not really though dont worry bout the Visible = true thing
+
+	local Properties = Combine({
+		Transparency	= 1;
+		Thickness		= 3;
+		Visible			= true;
+	}, Properties);
+
+	if shared.am_ic3 then -- sory just my preference, dynamic boxes will be optional in unnamed esp v2
+		Box['OutlineSquare']= NewDrawing'Square'(Properties);
+		Box['Square'] 		= NewDrawing'Square'(Properties);
+	elseif QUAD_SUPPORTED_EXPLOIT then
+		Box['Quad']			= NewDrawing'Quad'(Properties);
+	else
+		Box['TopLeft']		= NewDrawing'Line'(Properties);
+		Box['TopRight']		= NewDrawing'Line'(Properties);
+		Box['BottomLeft']	= NewDrawing'Line'(Properties);
+		Box['BottomRight']	= NewDrawing'Line'(Properties);
+	end
+
+	function Box:Update(CF, Size, Color, Properties, Parts)
+		if not CF or not Size then return end
+        for _, key in ipairs({"Quad", "TopLeft", "TopRight", "BottomLeft", "BottomRight", "Square"}) do
+            if self[key] then self[key].Thickness = Options.BoxThickness.Value end
+        end
+
+		if shared.am_ic3 and typeof(Parts) == 'table' then
+			local AllCorners = {};
+			
+			for i, v in pairs(Parts) do
+				-- if not v:IsA'BasePart' then continue end
+				
+				local CF, Size = v.CFrame, v.Size;
+				-- CF, Size = v.Parent:GetBoundingBox();
+
+				local Corners = {
+					Vector3.new(CF.X + Size.X / 2, CF.Y + Size.Y / 2, CF.Z + Size.Z / 2);
+					Vector3.new(CF.X - Size.X / 2, CF.Y + Size.Y / 2, CF.Z + Size.Z / 2);
+					Vector3.new(CF.X - Size.X / 2, CF.Y - Size.Y / 2, CF.Z - Size.Z / 2);
+					Vector3.new(CF.X + Size.X / 2, CF.Y - Size.Y / 2, CF.Z - Size.Z / 2);
+					Vector3.new(CF.X - Size.X / 2, CF.Y + Size.Y / 2, CF.Z - Size.Z / 2);
+					Vector3.new(CF.X + Size.X / 2, CF.Y + Size.Y / 2, CF.Z - Size.Z / 2);
+					Vector3.new(CF.X - Size.X / 2, CF.Y - Size.Y / 2, CF.Z + Size.Z / 2);
+					Vector3.new(CF.X + Size.X / 2, CF.Y - Size.Y / 2, CF.Z + Size.Z / 2);
+				};
+
+				for i, v in pairs(Corners) do
+					table.insert(AllCorners, v);
+				end
+
+				-- break
+			end
+
+			local xMin, yMin = Camera.ViewportSize.X, Camera.ViewportSize.Y;
+			local xMax, yMax = 0, 0;
+			local Vs = true;
+
+			for i, v in pairs(AllCorners) do				
+				local Position, V = WorldToViewport(v);
+
+				if not V then Vs = false break end
+
+				if Position.X > xMax then
+					xMax = Position.X;
+				end
+				if Position.X < xMin then
+					xMin = Position.X;
+				end
+				if Position.Y > yMax then
+					yMax = Position.Y;
+				end
+				if Position.Y < yMin then
+					yMin = Position.Y;
+				end
+			end
+
+			local xSize, ySize = xMax - xMin, yMax - yMin;
+
+			local Outline = Box['OutlineSquare'];
+			local Square = Box['Square'];
+			Outline.Visible = Vs;
+			Square.Visible = Vs;
+			Square.Position = V2New(xMin, yMin);
+			Square.Color	= Color;
+			Square.Thickness = math.floor(Outline.Thickness * 0.3);
+			-- Square.Position = V2New(xMin, yMin);
+			Square.Size = V2New(xSize, ySize);
+			Outline.Position = Square.Position;
+			Outline.Size = Square.Size;
+			Outline.Color = Color3.new(0.12, 0.12, 0.12);
+			Outline.Transparency = 0.75;
+
+			return
+		end
+		
+		local TLPos, Visible1	= WorldToViewport((CF * CFrame.new( Size.X,  Size.Y, 0)).Position);
+		local TRPos, Visible2	= WorldToViewport((CF * CFrame.new(-Size.X,  Size.Y, 0)).Position);
+		local BLPos, Visible3	= WorldToViewport((CF * CFrame.new( Size.X, -Size.Y, 0)).Position);
+		local BRPos, Visible4	= WorldToViewport((CF * CFrame.new(-Size.X, -Size.Y, 0)).Position);
+
+		local Quad = Box['Quad'];
+
+		if QUAD_SUPPORTED_EXPLOIT then
+			if Visible1 and Visible2 and Visible3 and Visible4 then
+				Quad.Visible = true;
+				Quad.Color	= Color;
+				Quad.PointA = V2New(TLPos.X, TLPos.Y);
+				Quad.PointB = V2New(TRPos.X, TRPos.Y);
+				Quad.PointC = V2New(BRPos.X, BRPos.Y);
+				Quad.PointD = V2New(BLPos.X, BLPos.Y);
+			else
+				Box['Quad'].Visible = false;
+			end
+		else
+			Visible1 = TLPos.Z > 0 -- (commented | reason: random flashes);
+			Visible2 = TRPos.Z > 0 -- (commented | reason: random flashes);
+			Visible3 = BLPos.Z > 0 -- (commented | reason: random flashes);
+			Visible4 = BRPos.Z > 0 -- (commented | reason: random flashes);
+
+			-- ## BEGIN UGLY CODE
+			if Visible1 then
+				Box['TopLeft'].Visible		= true;
+				Box['TopLeft'].Color		= Color;
+				Box['TopLeft'].From			= V2New(TLPos.X, TLPos.Y);
+				Box['TopLeft'].To			= V2New(TRPos.X, TRPos.Y);
+			else
+				Box['TopLeft'].Visible		= false;
+			end
+			if Visible2 then
+				Box['TopRight'].Visible		= true;
+				Box['TopRight'].Color		= Color;
+				Box['TopRight'].From		= V2New(TRPos.X, TRPos.Y);
+				Box['TopRight'].To			= V2New(BRPos.X, BRPos.Y);
+			else
+				Box['TopRight'].Visible		= false;
+			end
+			if Visible3 then
+				Box['BottomLeft'].Visible	= true;
+				Box['BottomLeft'].Color		= Color;
+				Box['BottomLeft'].From		= V2New(BLPos.X, BLPos.Y);
+				Box['BottomLeft'].To		= V2New(TLPos.X, TLPos.Y);
+			else
+				Box['BottomLeft'].Visible	= false;
+			end
+			if Visible4 then
+				Box['BottomRight'].Visible	= true;
+				Box['BottomRight'].Color		= Color;
+				Box['BottomRight'].From		= V2New(BRPos.X, BRPos.Y);
+				Box['BottomRight'].To		= V2New(BLPos.X, BLPos.Y);
+			else
+				Box['BottomRight'].Visible	= false;
+			end
+			if Properties and typeof(Properties) == 'table' then
+				GetTableData(Properties)(function(i, v)
+					pcall(Set, Box['TopLeft'],		i, v);
+					pcall(Set, Box['TopRight'],		i, v);
+					pcall(Set, Box['BottomLeft'],	i, v);
+					pcall(Set, Box['BottomRight'],	i, v);
+				end)
+			end
+			-- ## END UGLY CODE
+		end
+	end
+	function Box:SetVisible(bool)
+		if shared.am_ic3 then
+			Box['Square'].Visible = bool;
+			Box['OutlineSquare'].Visible = bool;
+		elseif self.Quad then
+			self.Quad.Visible = false
+		elseif self.TopLeft and self.TopRight and self.BottomLeft and self.BottomRight then
+			self.TopLeft.Visible = bool
+			self.TopRight.Visible = bool
+			self.BottomLeft.Visible = bool
+			self.BottomRight.Visible = bool
+		end
+	end
+	function Box:Remove()
+		self:SetVisible(false)
+
+		if shared.am_ic3 then
+			Box['Square']:Remove()
+			Box['OutlineSquare']:Remove()
+		elseif self.Quad then
+			Box['Quad']:Remove()
+		elseif self.TopLeft and self.TopRight and self.BottomLeft and self.BottomRight then
+			self.TopLeft:Remove()
+			self.TopRight:Remove()
+			self.BottomLeft:Remove()
+			self.BottomRight:Remove()
+		end
+	end
+
+	return Box;
+end
+
+
+local LastRayIgnoreUpdate, RayIgnoreList = 0, {}
+
+local function CheckRay(Instance, Distance, Position, Unit)
+	local Pass = true;
+	local Model = Instance;
+
+	if Distance > 999 then return false; end
+
+	if Instance.ClassName == 'Player' then
+		Model = GetCharacter(Instance);
+	end
+
+	if not Model then
+		Model = Instance.Parent;
+
+		if Model.Parent == workspace then
+			Model = Instance;
+		end
+	end
+
+	if not Model then return false end
+
+	local _Ray = Ray.new(Position, Unit * Distance)
+
+	if tick() - LastRayIgnoreUpdate > 3 then
+		LastRayIgnoreUpdate = tick()
+
+		table.clear(RayIgnoreList)
+
+		table.insert(RayIgnoreList, LocalPlayer.Character)
+		table.insert(RayIgnoreList, Camera)
+		
+		if Mouse.TargetFilter then table.insert(RayIgnoreList, Mouse.TargetFilter) end
+
+		if #IgnoreList > 64 then
+			while #IgnoreList > 64 do
+				table.remove(IgnoreList, 1)
+			end
+		end
+
+		for i, v in pairs(IgnoreList) do table.insert(RayIgnoreList, v) end
+	end
+
+	local Hit = workspace:FindPartOnRayWithIgnoreList(_Ray, RayIgnoreList)
+
+	if Hit and not Hit:IsDescendantOf(Model) then
+		Pass = false;
+		if Hit.Transparency >= .3 or not Hit.CanCollide and not Hit:IsA("Terrain") then -- Detect invisible walls
+			table.insert(IgnoreList, Hit)
+			-- IgnoreList[#IgnoreList + 1] = Hit;
+		end
+	end
+
+	return Pass;
+end
+
+local function CheckTeam(Player)
+	if Player.Neutral and LocalPlayer.Neutral then return true; end
+	return Player.TeamColor == LocalPlayer.TeamColor;
+end
+
+local function CheckPlayer(Player, Character)
+	if not Options.Enabled.Value then return false end
+
+	local Pass = true;
+	local Distance = 0;
+
+	if Player ~= LocalPlayer and Character then
+		if not Options.ShowTeam.Value and CheckTeam(Player) then
+			Pass = false;
+		end
+
+		local Head = Character:FindFirstChild'Head';
+
+		if Pass and Character and Head then
+			Distance = (Camera.CFrame.Position - Head.Position).Magnitude;
+			if Options.VisCheck.Value then
+				Pass = CheckRay(Player, Distance, Camera.CFrame.Position, (Head.Position - Camera.CFrame.Position).unit);
+			end
+			if Distance > Options.MaxDistance.Value then
+				Pass = false;
+			end
+		end
+	else
+		Pass = false;
+	end
+
+	return Pass, Distance;
+end
+
+local function CheckDistance(Instance)
+	if not Options.Enabled.Value then return false end
+
+	local Pass = true;
+	local Distance = 0;
+
+	if Instance ~= nil then
+		Distance = (Camera.CFrame.Position - Instance.Position).Magnitude;
+		if Options.VisCheck.Value then
+			Pass = CheckRay(Instance, Distance, Camera.CFrame.Position, (Instance.Position - Camera.CFrame.Position).unit);
+		end
+		if Distance > Options.MaxDistance.Value then
+			Pass = false;
+		end
+	else
+		Pass = false;
+	end
+
+	return Pass, Distance;
+end
+
+-- Additional Drawing primitives share the upstream renderer's filters and lifetime.
+local r6 = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+local r15 = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local function updateTarget()
+    targeted, targetKind = nil, nil
+    if not Options.Enabled.Value or not Options.ShowTarget.Value then return end
+    if targetProvider then
+        local ok, target = pcall(targetProvider)
+        if ok and target then targeted, targetKind = target, "Aim target" return end
+    end
+    -- Mouse.Target follows the actual cursor ray, including first person aim.
+    local hit = Mouse.Target
+    if touchOverlay then
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { LocalPlayer.Character, Camera }
+        local result = workspace:Raycast(Camera.CFrame.Position, Camera.CFrame.LookVector * Options.MaxDistance.Value, params)
+        hit = result and result.Instance
+    end
+    if not hit then return end
+    for _, player in ipairs(Players:GetPlayers()) do
+        local model = GetCharacter(player)
+        if player ~= LocalPlayer and model and hit:IsDescendantOf(model) then
+            targeted, targetKind = player, "Under crosshair"
+            return
+        end
+    end
+end
+local function targetSuffix(player)
+    return isTargeted(player) and (" [" .. targetKind .. "]") or ""
+end
+local function updateExtras()
+    if not Options.Enabled.Value or not Options.ShowSkeleton.Value then
+        for _, data in pairs(shared.InstanceData) do
+            for i = 1, #r15 do
+                local line = data.Instances["Skeleton" .. i]
+                if line then line.Visible = false end
+            end
+        end
+        return
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        local data = shared.InstanceData[player.Name]
+        if not data then continue end
+        -- Flat entries use the same removal and camera-loss paths as upstream.
+        for i = 1, #r15 do
+            local line = data.Instances["Skeleton" .. i]
+            if line then line.Visible = false end
+        end
+        if not Options.ShowSkeleton.Value or not Options.Enabled.Value then continue end
+        local model = GetCharacter(player)
+        if not model or not CheckPlayer(player, model) then continue end
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        local head, root = model:FindFirstChild("Head"), model:FindFirstChild("HumanoidRootPart")
+        if not humanoid or humanoid.Health <= 0 or humanoid:GetState().Name == "Dead" or not head or not root then continue end
+        local links = model:FindFirstChild("UpperTorso") and r15 or r6
+        local color = Options.ShowTeamColor.Value and player.TeamColor.Color or style.SkeletonColor
+        color = playerColor(player, color)
+        for i, link in ipairs(links) do
+            local a, b = model:FindFirstChild(link[1]), model:FindFirstChild(link[2])
+            if not a or not b or not a:IsA("BasePart") or not b:IsA("BasePart") then continue end
+            local pa, va = WorldToViewport(a.Position)
+            local pb, vb = WorldToViewport(b.Position)
+            if not va or not vb or pa.Z <= 0 or pb.Z <= 0 then continue end
+            local key = "Skeleton" .. i
+            local line = data.Instances[key]
+            if not line then
+                line = NewDrawing("Line")({ Visible = false, Transparency = 1 })
+                data.Instances[key] = line
+            end
+            line.From, line.To = V2New(pa.X, pa.Y), V2New(pb.X, pb.Y)
+            line.Color, line.Thickness, line.Visible = color, Options.SkeletonThickness.Value, true
+        end
+    end
+end
+
+local function UpdatePlayerData()
+	if (tick() - LastRefresh) > (Options.RefreshRate.Value / 1000) then
+		LastRefresh = tick();
+		for i, v in pairs(Players:GetPlayers()) do
+			if v == LocalPlayer then continue end
+			local Data = shared.InstanceData[v.Name] or { Instances = {}; };
+
+			Data.Instances['Box'] = Data.Instances['Box'] or LineBox:Create{Thickness = 4};
+			Data.Instances['OutlineTracer'] = Data.Instances['OutlineTracer'] or NewDrawing'Line'{
+				Transparency	= 1;
+				Thickness		= 3;
+				Color			= Color3.new(0.1, 0.1, 0.1);
+			}
+			Data.Instances['Tracer'] = Data.Instances['Tracer'] or NewDrawing'Line'{
+				Transparency	= 1;
+				Thickness		= 1;
+			}
+			Data.Instances['HeadDot'] = Data.Instances['HeadDot'] or NewDrawing'Circle'{
+				Filled			= true;
+				NumSides		= 30;
+			}
+			Data.Instances['NameTag'] = Data.Instances['NameTag'] or NewDrawing'Text'{
+				Size			= Options.TextSize.Value;
+				Center			= true;
+				Outline			= Options.TextOutline.Value;
+				OutlineOpacity	= 1;
+				Visible			= true;
+			};
+			Data.Instances['DistanceHealthTag'] = Data.Instances['DistanceHealthTag'] or NewDrawing'Text'{
+				Size			= Options.TextSize.Value - 1;
+				Center			= true;
+				Outline			= Options.TextOutline.Value;
+				OutlineOpacity	= 1;
+				Visible			= true;
+			};
+
+			local NameTag		= Data.Instances['NameTag'];
+			local DistanceTag	= Data.Instances['DistanceHealthTag'];
+			local Tracer		= Data.Instances['Tracer'];
+			local OutlineTracer	= Data.Instances['OutlineTracer'];
+			local HeadDot		= Data.Instances['HeadDot'];
+			local Box			= Data.Instances['Box'];
+
+			local Character = GetCharacter(v);
+			local Pass, Distance = CheckPlayer(v, Character);
+
+			if Pass and Character then
+				local Humanoid = Character:FindFirstChildOfClass'Humanoid';
+				local Head = Character:FindFirstChild'Head';
+				local HumanoidRootPart = Character:FindFirstChild(CustomRootPartName or 'HumanoidRootPart')
+
+				local Dead = (Humanoid and Humanoid:GetState().Name == 'Dead')
+				
+				if type(GetAliveState) == 'function' then
+					Dead = (not GetAliveState(v, Character))
+				end
+
+				if Character ~= nil and Head and HumanoidRootPart and not Dead then
+					local ScreenPosition, Vis = WorldToViewport(Head.Position);
+					local Color = Rainbow and Color3.fromHSV(tick() * 128 % 255/255, 1, 1) or (CheckTeam(v) and TeamColor or EnemyColor); Color = Options.ShowTeamColor.Value and v.TeamColor.Color or Color;
+					local OPos = Camera.CFrame:pointToObjectSpace(Head.Position);
+					
+					if ScreenPosition.Z < 0 then
+						local AT = math.atan2(OPos.Y, OPos.X) + math.pi;
+						OPos = CFrame.Angles(0, 0, AT):vectorToWorldSpace((CFrame.Angles(0, math.rad(89.9),
